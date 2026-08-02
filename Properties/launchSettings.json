@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "MaGoPerformance (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "MaGoPerformance (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}
