@@ -1,0 +1,66 @@
+name: Registry benchmark pilot
+on:
+  push:
+    branches: ['benchmark/registry-pilot']
+    paths: ['.github/workflows/registry-benchmark-pilot.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/registry-benchmark-pilot.yml']
+permissions:
+  contents: read
+concurrency:
+  group: registry-pilot
+  cancel-in-progress: true
+jobs:
+  smb:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Benchmark SMB file metadata cache
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
+          $name = 'FileInfoCacheEntriesMax'
+          $original = (Get-SmbClientConfiguration).FileInfoCacheEntriesMax
+          $root = Join-Path $env:RUNNER_TEMP 'mago-smb-pilot'
+          $share = 'MaGoPilot'
+          $out = Join-Path $env:RUNNER_TEMP 'mago-results'
+          New-Item -ItemType Directory -Path $root,$out -Force | Out-Null
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json | Set-Content (Join-Path $out 'os.json')
+          $rows = [System.Collections.Generic.List[object]]::new()
+          try {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            New-SmbShare -Name $share -Path $root -FullAccess $identity | Out-Null
+            0..95 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $root "f$_.txt"),'test') }
+            $unc = '\\localhost\MaGoPilot'
+            if (-not (Test-Path "$unc\f0.txt")) { throw 'SMB loopback unavailable' }
+            $rng = [Random]::new(691)
+            $conditions = @(16,64,256,$original) | Sort-Object -Unique
+            foreach ($block in 1..100) {
+              $files = @(0..767 | ForEach-Object { "$unc\f$($rng.Next(96)).txt" })
+              foreach ($value in ($conditions | Sort-Object { $rng.Next() })) {
+                Set-SmbClientConfiguration -FileInfoCacheEntriesMax $value -Force
+                $effective = (Get-SmbClientConfiguration).FileInfoCacheEntriesMax
+                if ($effective -ne $value) { throw "Effective value mismatch $value vs $effective" }
+                $reg = Get-ItemPropertyValue -Path $key -Name $name -ErrorAction SilentlyContinue
+                # Expire metadata cache before each condition; then use identical access trace.
+                Start-Sleep -Seconds ((Get-SmbClientConfiguration).FileInfoCacheLifetime + 1)
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                foreach ($file in $files) { [void][IO.File]::GetAttributes($file) }
+                $sw.Stop()
+                $rows.Add([pscustomobject]@{block=$block;requested=$value;effective=$effective;registry=$reg;baseline=$original;milliseconds=$sw.Elapsed.TotalMilliseconds;operations=$files.Count})
+              }
+              $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation
+            }
+          } finally {
+            if ($rows.Count) { $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation }
+            Set-SmbClientConfiguration -FileInfoCacheEntriesMax $original -Force
+            Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue
+          }
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry-pilot-results
+          path: ${{ runner.temp }}/mago-results
