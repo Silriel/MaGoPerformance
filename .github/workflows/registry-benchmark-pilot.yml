@@ -1,66 +1,117 @@
-name: Registry benchmark pilot
+name: Registry benchmark SMB
 on:
-  push:
-    branches: ['benchmark/registry-pilot']
-    paths: ['.github/workflows/registry-benchmark-pilot.yml']
   pull_request:
     branches: [main]
     paths: ['.github/workflows/registry-benchmark-pilot.yml']
+  workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: registry-pilot
-  cancel-in-progress: true
 jobs:
   smb:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: DirectoryCacheEntriesMax
+            lifetime: DirectoryCacheLifetime
+            values: '1,4,8,16,32,64,128,0,256,65536'
+          - name: FileInfoCacheEntriesMax
+            lifetime: FileInfoCacheLifetime
+            values: '1,16,32,64,128,256,512,0,1024,65536'
+          - name: FileNotFoundCacheEntriesMax
+            lifetime: FileNotFoundCacheLifetime
+            values: '1,32,64,128,256,512,1024,0,2048,65536'
     steps:
-      - name: Benchmark SMB file metadata cache
+      - name: Benchmark real SMB operations
         shell: powershell
+        env:
+          SETTING: ${{ matrix.name }}
+          LIFETIME: ${{ matrix.lifetime }}
+          VALUES: ${{ matrix.values }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $name = $env:SETTING
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
-          $name = 'FileInfoCacheEntriesMax'
-          $original = (Get-SmbClientConfiguration).FileInfoCacheEntriesMax
-          $root = Join-Path $env:RUNNER_TEMP 'mago-smb-pilot'
-          $share = 'MaGoPilot'
+          $config = Get-SmbClientConfiguration
+          $baseline = [uint32]$config.$name
+          $lifetime = [int]$config.($env:LIFETIME)
+          $original = Get-ItemPropertyValue -Path $key -Name $name -ErrorAction SilentlyContinue
+          $root = Join-Path $env:RUNNER_TEMP 'mago-smb'
           $out = Join-Path $env:RUNNER_TEMP 'mago-results'
           New-Item -ItemType Directory -Path $root,$out -Force | Out-Null
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json | Set-Content (Join-Path $out 'os.json')
-          $rows = [System.Collections.Generic.List[object]]::new()
+          $rows = [Collections.Generic.List[object]]::new()
+          $status = [Collections.Generic.List[object]]::new()
+          $valid = [Collections.Generic.List[string]]::new()
+          $rng = [Random]::new(691)
+          function Set-Condition([string]$condition) {
+            if ($condition -eq 'absent') {
+              $p = @{Force=$true}; $p[$name]=$true
+              Reset-SmbClientConfiguration @p
+            } else {
+              $p = @{Force=$true}; $p[$name]=[uint32]$condition
+              Set-SmbClientConfiguration @p
+            }
+            $effective = [uint32](Get-SmbClientConfiguration).$name
+            if ($condition -ne 'absent' -and $effective -ne [uint32]$condition) { throw "Requested $condition but effective $effective" }
+            return $effective
+          }
           try {
-            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            New-SmbShare -Name $share -Path $root -FullAccess $identity | Out-Null
-            0..95 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $root "f$_.txt"),'test') }
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            New-SmbShare -Name MaGoPilot -Path $root -FullAccess $identity | Out-Null
+            0..95 | ForEach-Object {
+              $d = New-Item -ItemType Directory -Path (Join-Path $root "d$_") -Force
+              [IO.File]::WriteAllText((Join-Path $d.FullName 'file.txt'),'test')
+            }
             $unc = '\\localhost\MaGoPilot'
-            if (-not (Test-Path "$unc\f0.txt")) { throw 'SMB loopback unavailable' }
-            $rng = [Random]::new(691)
-            $conditions = @(16,64,256,$original) | Sort-Object -Unique
+            if (-not (Test-Path "$unc\d0\file.txt")) { throw 'SMB loopback unavailable' }
+            $candidates = @($env:VALUES.Split(',') + [string]$baseline + 'absent') | Select-Object -Unique
+            foreach ($c in $candidates) {
+              try {
+                $e = Set-Condition $c
+                $valid.Add($c)
+                $status.Add([pscustomobject]@{condition=$c;effective=$e;status='accepted'})
+              } catch {
+                $status.Add([pscustomobject]@{condition=$c;effective='';status=$_.Exception.Message})
+              }
+            }
+            $status | Export-Csv (Join-Path $out 'conditions.csv') -NoTypeInformation
             foreach ($block in 1..100) {
-              $files = @(0..767 | ForEach-Object { "$unc\f$($rng.Next(96)).txt" })
-              foreach ($value in ($conditions | Sort-Object { $rng.Next() })) {
-                Set-SmbClientConfiguration -FileInfoCacheEntriesMax $value -Force
-                $effective = (Get-SmbClientConfiguration).FileInfoCacheEntriesMax
-                if ($effective -ne $value) { throw "Effective value mismatch $value vs $effective" }
+              $trace = @(0..767 | ForEach-Object { $rng.Next(96) })
+              foreach ($c in ($valid | Sort-Object { $rng.Next() })) {
+                $effective = Set-Condition $c
                 $reg = Get-ItemPropertyValue -Path $key -Name $name -ErrorAction SilentlyContinue
-                # Expire metadata cache before each condition; then use identical access trace.
-                Start-Sleep -Seconds ((Get-SmbClientConfiguration).FileInfoCacheLifetime + 1)
+                Start-Sleep -Seconds ([Math]::Max(1,$lifetime+1))
                 $sw = [Diagnostics.Stopwatch]::StartNew()
-                foreach ($file in $files) { [void][IO.File]::GetAttributes($file) }
+                foreach ($i in $trace) {
+                  switch ($name) {
+                    'DirectoryCacheEntriesMax' { [void][IO.Directory]::GetFileSystemEntries("$unc\d$i") }
+                    'FileInfoCacheEntriesMax' { [void][IO.File]::GetAttributes("$unc\d$i\file.txt") }
+                    'FileNotFoundCacheEntriesMax' { if ([IO.File]::Exists("$unc\d$i\missing.txt")) { throw 'Unexpected file' } }
+                  }
+                }
                 $sw.Stop()
-                $rows.Add([pscustomobject]@{block=$block;requested=$value;effective=$effective;registry=$reg;baseline=$original;milliseconds=$sw.Elapsed.TotalMilliseconds;operations=$files.Count})
+                $rows.Add([pscustomobject]@{setting=$name;block=$block;condition=$c;effective=$effective;registry=$reg;baseline=$baseline;milliseconds=$sw.Elapsed.TotalMilliseconds;operations=$trace.Count})
               }
               $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation
             }
           } finally {
             if ($rows.Count) { $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation }
-            Set-SmbClientConfiguration -FileInfoCacheEntriesMax $original -Force
-            Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue
+            if ($null -eq $original) {
+              $p = @{Force=$true}; $p[$name]=$true
+              Reset-SmbClientConfiguration @p
+            } else {
+              $p = @{Force=$true}; $p[$name]=$baseline
+              Set-SmbClientConfiguration @p
+            }
+            Remove-SmbShare -Name MaGoPilot -Force -ErrorAction SilentlyContinue
           }
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: registry-pilot-results
+          name: registry-${{ matrix.name }}
           path: ${{ runner.temp }}/mago-results
