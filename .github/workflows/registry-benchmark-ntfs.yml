@@ -1,0 +1,65 @@
+name: Registry benchmark NTFS
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/registry-benchmark-ntfs.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ntfs:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Benchmark short filename creation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          $name = 'NtfsDisable8dot3NameCreation'
+          $rk = Get-Item -LiteralPath $key
+          $original = $rk.GetValue($name,$null)
+          $rk.Close()
+          $root = Join-Path $env:RUNNER_TEMP 'mago-ntfs'
+          $out = Join-Path $env:RUNNER_TEMP 'mago-ntfs-results'
+          New-Item -ItemType Directory -Path $root,$out -Force | Out-Null
+          $volume = [IO.Path]::GetPathRoot($root).TrimEnd('\')
+          $drive = [IO.DriveInfo]::new($volume)
+          if ($drive.DriveFormat -ne 'NTFS') { throw 'Test volume is not NTFS' }
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json | Set-Content (Join-Path $out 'os.json')
+          $rows = [Collections.Generic.List[object]]::new()
+          $rng = [Random]::new(691)
+          function Set-Mode([int]$v) {
+            & fsutil.exe 8dot3name set $v | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "fsutil set failed: $v" }
+            $k = Get-Item -LiteralPath $key
+            try { if ($k.GetValue($name,$null) -ne $v) { throw 'Registry readback mismatch' } } finally { $k.Close() }
+          }
+          try {
+            foreach ($block in 1..100) {
+              foreach ($v in (@(0,1,2,3) | Sort-Object { $rng.Next() })) {
+                Set-Mode $v
+                $state = (& fsutil.exe 8dot3name query $volume | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0) { throw 'Volume state query failed' }
+                $dir = Join-Path $root "$block-$v"
+                New-Item -ItemType Directory -Path $dir | Out-Null
+                $paths = @(0..255 | ForEach-Object { Join-Path $dir ('longfilename-{0:D6}-benchmark.dat' -f $_) })
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                foreach ($file in $paths) { [IO.File]::WriteAllBytes($file,[byte[]]@(1,2,3,4)) }
+                $sw.Stop()
+                $rows.Add([pscustomobject]@{setting=$name;block=$block;value=$v;baseline=$original;milliseconds=$sw.Elapsed.TotalMilliseconds;operations=$paths.Count;volume_state=$state})
+                Remove-Item -LiteralPath $dir -Recurse -Force
+              }
+              $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation
+            }
+          } finally {
+            if ($rows.Count) { $rows | Export-Csv (Join-Path $out 'samples.csv') -NoTypeInformation }
+            if ($null -ne $original) { Set-Mode $original } else { Remove-ItemProperty -LiteralPath $key -Name $name -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry-ntfs-8dot3
+          path: ${{ runner.temp }}/mago-ntfs-results
